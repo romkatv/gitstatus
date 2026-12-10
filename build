@@ -222,12 +222,13 @@ if [ "$gitstatus_cpu" = x86-64 ]; then
   cflags="$cflags -mtune=generic"
 fi
 
-libgit2_cmake_flags=
+libgit2_cmake_flags="-DEXPERIMENTAL_SHA256=ON"
 libgit2_cflags="${CFLAGS-} $cflags -O3 -DNDEBUG"
 
 gitstatus_cxx=g++
-gitstatus_cxxflags="${CXXFLAGS-} $cflags -I${workdir}/libgit2/include -DGITSTATUS_ZERO_NSEC -D_GNU_SOURCE -D_GLIBCXX_ASSERTIONS"
+gitstatus_cxxflags="${CXXFLAGS-} $cflags -I${workdir}/libgit2/include -DGIT_EXPERIMENTAL_SHA256=1 -DGITSTATUS_ZERO_NSEC -D_GNU_SOURCE -D_GLIBCXX_ASSERTIONS"
 gitstatus_ldflags="${LDFLAGS-} $ldflags -L${workdir}/libgit2/build"
+gitstatus_libgit2_ldlib=-lgit2-experimental
 gitstatus_ldlibs=
 gitstatus_make=make
 
@@ -323,7 +324,7 @@ if [ ! -e "$libgit2_tarball" ]; then
         exit 1
       fi
     fi
-    libgit2_url=https://github.com/romkatv/libgit2/archive/"$libgit2_version".tar.gz
+    libgit2_url=https://github.com/libgit2/libgit2/archive/"$libgit2_version".tar.gz
     if ! >"$libgit2_tmp" command wget --no-config -qO- -- "$libgit2_url" &&
        ! >"$libgit2_tmp" command wget             -qO- -- "$libgit2_url"; then
       set -x
@@ -389,7 +390,8 @@ CFLAGS="$libgit2_cflags" command cmake \
   -DUSE_HTTP_PARSER=builtin            \
   -DUSE_SSH=OFF                        \
   -DUSE_HTTPS=OFF                      \
-  -DBUILD_CLAR=OFF                     \
+  -DBUILD_TESTS=OFF                    \
+  -DBUILD_CLI=OFF                      \
   -DUSE_GSSAPI=OFF                     \
   -DUSE_NTLMCLIENT=OFF                 \
   -DBUILD_SHARED_LIBS=OFF              \
@@ -403,6 +405,7 @@ APPNAME="$appname".tmp           \
   CXX="${CXX:-$gitstatus_cxx}"   \
   CXXFLAGS="$gitstatus_cxxflags" \
   LDFLAGS="$gitstatus_ldflags"   \
+  GITSTATUS_LIBGIT2_LDLIB="$gitstatus_libgit2_ldlib" \
   LDLIBS="$gitstatus_ldlibs"     \
   command "$gitstatus_make" -C "$outdir" -j "$cpus"
 
