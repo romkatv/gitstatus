@@ -284,7 +284,7 @@ PushRemotePtr GetPushRemote(git_repository* repo, const git_reference* local) {
 
   auto res = std::make_unique<PushRemote>();
   res->name = std::move(name);
-  res->url = remote ? (git_remote_url(remote) ?: "") : "";
+  res->url = remote ? (git_remote_pushurl(remote) ?: git_remote_url(remote) ?: "") : "";
   res->ref = std::exchange(ref, nullptr);
   return PushRemotePtr(res.release());
 }
