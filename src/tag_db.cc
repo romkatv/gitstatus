@@ -58,13 +58,13 @@ constexpr int8_t kUnhex[256] = {
 
 struct {
   bool operator()(const Tag* x, const git_oid& y) const {
-    return std::memcmp(x->id.id, y.id, GIT_OID_RAWSZ) < 0;
+    return std::memcmp(x->id.id, y.id, GIT_OID_SHA1_SIZE) < 0;
   }
   bool operator()(const git_oid& x, const Tag* y) const {
-    return std::memcmp(x.id, y->id.id, GIT_OID_RAWSZ) < 0;
+    return std::memcmp(x.id, y->id.id, GIT_OID_SHA1_SIZE) < 0;
   }
   bool operator()(const Tag* x, const Tag* y) const {
-    return std::memcmp(x->id.id, y->id.id, GIT_OID_RAWSZ) < 0;
+    return std::memcmp(x->id.id, y->id.id, GIT_OID_SHA1_SIZE) < 0;
   }
 } constexpr ById = {};
 
@@ -81,8 +81,8 @@ struct {
 } constexpr ByName = {};
 
 void ParseOid(unsigned char* oid, const char* begin, const char* end) {
-  VERIFY(end >= begin + GIT_OID_HEXSZ);
-  for (size_t i = 0; i != GIT_OID_HEXSZ; i += 2) {
+  VERIFY(end >= begin + GIT_OID_SHA1_HEXSIZE);
+  for (size_t i = 0; i != GIT_OID_SHA1_HEXSIZE; i += 2) {
     *oid++ = kUnhex[+begin[i]] << 4 | kUnhex[+begin[i + 1]];
   }
 }
@@ -132,7 +132,7 @@ std::string TagDb::TagForCommit(const git_oid& oid) {
 
   if ((std::unique_lock<std::mutex>(mutex_), id2name_dirty_)) {
     for (auto it = name2id_.rbegin(); it != name2id_.rend(); ++it) {
-      if (!memcmp((*it)->id.id, oid.id, GIT_OID_RAWSZ) && !IsLooseTag((*it)->name)) {
+      if (!memcmp((*it)->id.id, oid.id, GIT_OID_SHA1_SIZE) && !IsLooseTag((*it)->name)) {
         if (res < (*it)->name) res = (*it)->name;
         break;
       }
@@ -246,8 +246,9 @@ void TagDb::ParsePack() {
 
   while (p != e) {
     Tag* tag = pack_arena_.Allocate<Tag>();
+    tag->id.type = GIT_OID_SHA1;
     ParseOid(tag->id.id, p, e);
-    p += GIT_OID_HEXSZ;
+    p += GIT_OID_SHA1_HEXSIZE;
     VERIFY(*p++ == ' ');
     const char* ref = p;
     VERIFY(p = std::strchr(p, '\n'));
@@ -255,7 +256,7 @@ void TagDb::ParsePack() {
     ++p;
     if (*p == '^') {
       ParseOid(tag->id.id, p + 1, e);
-      p += GIT_OID_HEXSZ + 1;
+      p += GIT_OID_SHA1_HEXSIZE + 1;
       if (p != e) {
         VERIFY((p = std::strchr(p, '\n')));
         ++p;
@@ -296,16 +297,17 @@ bool TagDb::TagHasTarget(const char* name, const git_oid* target) const {
   static constexpr size_t kMaxDerefCount = 10;
 
   git_reference* ref;
-  if (git_refdb_lookup(&ref, refdb_, name)) return false;
+  if (git_reference_lookup(&ref, repo_, name)) return false;
   ON_SCOPE_EXIT(&) { git_reference_free(ref); };
 
   for (int i = 0; i != kMaxDerefCount && git_reference_type(ref) == GIT_REFERENCE_SYMBOLIC; ++i) {
     git_reference* dst;
-    const char* ref_name = git_reference_name(ref);
-    if (git_refdb_lookup(&dst, refdb_, ref_name)) {
-      const char* tag_name = StripTag(ref_name);
+    const char* ref_name = git_reference_symbolic_target(ref);
+    if (!ref_name || git_reference_lookup(&dst, repo_, ref_name)) {
+      const char* tag_name = ref_name ? StripTag(ref_name) : nullptr;
+      if (!tag_name) return false;
       auto it = std::lower_bound(name2id_.begin(), name2id_.end(), tag_name, ByName);
-      return it != name2id_.end() && !strcmp((*it)->name, tag_name) && !IsLooseTag(tag_name) &&
+      return it != name2id_.end() && !std::strcmp((*it)->name, tag_name) && !IsLooseTag(tag_name) &&
              git_oid_equal(&(*it)->id, target);
     }
     git_reference_free(ref);
