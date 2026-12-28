@@ -187,6 +187,12 @@ IndexStats Repo::GetIndexStats(const git_oid* head, git_config* cfg) {
   std::vector<const char*> dirty_candidates;
   const size_t index_size = git_index_entrycount(git_index_);
 
+  // Workers borrow dirty_candidates and the index even if a later scan throws.
+  bool waited = false;
+  ON_SCOPE_EXIT(&) {
+    if (!waited) Wait();
+  };
+
   if (!lim_.max_num_staged && !lim_.max_num_conflicted) {
     head_ = {};
     Store(staged_, {});
@@ -243,6 +249,7 @@ IndexStats Repo::GetIndexStats(const git_oid* head, git_config* cfg) {
   }
 
   Wait();
+  waited = true;
   VERIFY(!Load(error_));
   if (head && (lim_.max_num_staged || lim_.max_num_conflicted)) head_ = *head;
 
@@ -495,17 +502,12 @@ void Repo::RunAsync(std::function<void()> f) {
   Inc(inflight_);
   try {
     GlobalThreadPool()->Schedule([this, f = std::move(f)] {
+      // Publish failures before the last worker releases Wait().
+      ON_SCOPE_EXIT(&) { DecInflight(); };
       try {
-        ON_SCOPE_EXIT(&) { DecInflight(); };
         f();
       } catch (const Exception&) {
-        if (!Load(error_)) {
-          std::unique_lock<std::mutex> lock(mutex_);
-          if (!Load(error_)) {
-            Store(error_, true);
-            cv_.notify_one();
-          }
-        }
+        Store(error_, true);
       }
     });
   } catch (...) {
