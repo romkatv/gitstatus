@@ -18,6 +18,7 @@
 #include "repo_cache.h"
 
 #include <cstring>
+#include <sys/stat.h>
 
 #include "check.h"
 #include "git.h"
@@ -106,10 +107,20 @@ Repo* RepoCache::Open(const std::string& dir, bool from_dotgit) {
   }
 
   auto it = cache_.find(gitdir);
+  struct stat gitdir_stat;
+  if (stat(gitdir.c_str(), &gitdir_stat)) {
+    Erase(it);
+    return nullptr;
+  }
   if (it != cache_.end()) {
-    lru_.erase(it->second->lru);
-    it->second->lru = lru_.insert({Clock::now(), it});
-    return it->second.get();
+    Entry& entry = *it->second;
+    if (entry.gitdir_dev == gitdir_stat.st_dev && entry.gitdir_ino == gitdir_stat.st_ino) {
+      lru_.erase(entry.lru);
+      entry.lru = lru_.insert({Clock::now(), it});
+      return &entry;
+    }
+    // A new repository at the same path must not inherit the old index and caches.
+    Erase(it);
   }
 
   // Opening from gitdir is faster but we cannot use it when gitdir came from a .git file.
@@ -143,6 +154,8 @@ Repo* RepoCache::Open(const std::string& dir, bool from_dotgit) {
     git_refdb_free(refdb);
 
     elem = std::make_unique<Entry>(std::exchange(repo, nullptr), lim_);
+    elem->gitdir_dev = gitdir_stat.st_dev;
+    elem->gitdir_ino = gitdir_stat.st_ino;
   }
   elem->lru = lru_.insert({Clock::now(), x.first});
   return elem.get();

@@ -25,6 +25,7 @@
 #include <utility>
 
 #include <git2.h>
+#include <sys/types.h>
 
 #include "options.h"
 #include "repo.h"
@@ -51,6 +52,8 @@ class RepoCache {
 
   struct Entry : Repo {
     using Repo::Repo;
+    dev_t gitdir_dev;
+    ino_t gitdir_ino;
     LRU::iterator lru;
   };
 };
