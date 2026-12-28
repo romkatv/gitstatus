@@ -88,7 +88,7 @@ typeset -g _gitstatus_plugin_dir"${1:-}"="${${(%):-%x}:A:h}"
 # If VCS_STATUS_RESULT is ok-sync or ok-async, additional variables are set:
 #
 #   VCS_STATUS_WORKDIR              Git repo working directory. Not empty.
-#   VCS_STATUS_COMMIT               Commit hash that HEAD is pointing to. Either 40 hex digits or
+#   VCS_STATUS_COMMIT               HEAD commit hash (40 or 64 hex digits), or
 #                                   empty if there is no HEAD (empty repo).
 #   VCS_STATUS_COMMIT_ENCODING      Encoding of the HEAD's commit message. Empty value means UTF-8.
 #   VCS_STATUS_COMMIT_SUMMARY       The first paragraph of the HEAD's commit message as one line.
