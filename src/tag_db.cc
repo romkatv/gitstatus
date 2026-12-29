@@ -18,6 +18,7 @@
 #include "tag_db.h"
 
 #include <fcntl.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -121,6 +122,18 @@ const char* StripTag(const char* ref) {
   return ref;
 }
 
+bool UsesReftable(git_repository* repo) {
+  git_config* config;
+  VERIFY(!git_repository_config(&config, repo)) << GitError();
+  ON_SCOPE_EXIT(=) { git_config_free(config); };
+  git_config_entry* entry;
+  int err = git_config_get_entry(&entry, config, "extensions.refstorage");
+  if (err == GIT_ENOTFOUND) return false;
+  VERIFY(!err) << GitError();
+  ON_SCOPE_EXIT(=) { git_config_entry_free(entry); };
+  return entry->value && !strcasecmp(entry->value, "reftable");
+}
+
 git_refdb* RefDb(git_repository* repo) {
   git_refdb* res;
   VERIFY(!git_repository_refdb(&res, repo)) << GitError();
@@ -131,6 +144,7 @@ git_refdb* RefDb(git_repository* repo) {
 
 TagDb::TagDb(git_repository* repo)
     : repo_(repo),
+      reftable_(UsesReftable(repo)),
       refdb_(RefDb(repo)),
       oid_type_(git_repository_oid_type(repo)),
       oid_raw_size_(OidRawSize(oid_type_)),
@@ -147,6 +161,8 @@ TagDb::~TagDb() {
 }
 
 std::string TagDb::TagForCommit(const git_oid& oid) {
+  if (reftable_) return ReftableTagForCommit(oid);
+
   ReadLooseTags();
   UpdatePack();
 
@@ -157,7 +173,11 @@ std::string TagDb::TagForCommit(const git_oid& oid) {
   for (const char* tag : loose_tags_) {
     ref.resize(prefix_len);
     ref += tag;
-    if (res < tag && TagHasTarget(ref.c_str(), &oid)) res = tag;
+    git_reference* resolved;
+    if (res < tag && !git_reference_lookup(&resolved, repo_, ref.c_str()) &&
+        TagHasTarget(resolved, &oid)) {
+      res = tag;
+    }
   }
 
   if ((std::unique_lock<std::mutex>(mutex_), id2name_dirty_)) {
@@ -174,6 +194,29 @@ std::string TagDb::TagForCommit(const git_oid& oid) {
     }
   }
 
+  return res;
+}
+
+std::string TagDb::ReftableTagForCommit(const git_oid& oid) const {
+  git_reference_iterator* it;
+  // libgit2 2.0.0 seeks to the literal glob in reftables. Put '*' before
+  // the slash so tags that sort before '*' (e.g. !tag) aren't skipped.
+  VERIFY(!git_reference_iterator_glob_new(&it, repo_, "refs/tags*")) << GitError();
+  ON_SCOPE_EXIT(=) { git_reference_iterator_free(it); };
+
+  std::string res;
+  git_reference* ref;
+  int err;
+  while (!(err = git_reference_next(&ref, it))) {
+    const char* tag = StripTag(git_reference_name(ref));
+    if (!tag || res >= tag) {
+      git_reference_free(ref);
+      continue;
+    }
+    std::string name = tag;
+    if (TagHasTarget(ref, &oid)) res = std::move(name);
+  }
+  VERIFY(err == GIT_ITEROVER) << GitError();
   return res;
 }
 
@@ -322,11 +365,9 @@ bool TagDb::IsLooseTag(const char* name) const {
                             [](const char* a, const char* b) { return std::strcmp(a, b) < 0; });
 }
 
-bool TagDb::TagHasTarget(const char* name, const git_oid* target) const {
+bool TagDb::TagHasTarget(git_reference* ref, const git_oid* target) const {
   static constexpr size_t kMaxDerefCount = 10;
 
-  git_reference* ref;
-  if (git_reference_lookup(&ref, repo_, name)) return false;
   ON_SCOPE_EXIT(&) { git_reference_free(ref); };
 
   for (int i = 0; i != kMaxDerefCount && git_reference_type(ref) == GIT_REFERENCE_SYMBOLIC; ++i) {
