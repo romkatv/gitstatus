@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -75,6 +76,10 @@ T Exchange(std::atomic<T>& x, T v) {
   return x.exchange(v, std::memory_order_relaxed);
 }
 
+bool IndexIsCaseSensitive(git_index* index) {
+  return !(git_index_caps(index) & GIT_INDEX_CAPABILITY_IGNORE_CASE);
+}
+
 const char* DeltaStr(git_delta_t t) {
   switch (t) {
     case GIT_DELTA_UNMODIFIED: return "unmodified";
@@ -124,6 +129,35 @@ Repo::~Repo() {
   git_repository_free(repo_);
 }
 
+void Repo::RefreshIndex() {
+  // Sample before reading so a concurrent replacement is noticed on the next request.
+  git_buf path = {};
+  ON_SCOPE_EXIT(&) { git_buf_dispose(&path); };
+  VERIFY(!git_repository_item_path(&path, repo_, GIT_REPOSITORY_ITEM_INDEX)) << GitError();
+  struct stat st = {};
+  bool exists = !stat(path.ptr, &st);
+  VERIFY(exists || errno == ENOENT) << Errno();
+  if (!git_index_) {
+    VERIFY(!git_repository_index(&git_index_, repo_)) << GitError();
+    // Query an attribute (doesn't matter which) to initialize repo's attribute
+    // cache. It's a workaround for synchronization bugs (data races) in libgit2
+    // that result from lazy cache initialization without synchronization.
+    // Thankfully, subsequent cache reads and writes are properly synchronized.
+    const char* attr;
+    VERIFY(!git_attr_get(&attr, repo_, 0, "x", "x")) << GitError();
+  } else if (exists && StatEq(st, index_stat_)) {
+    return;  // The cached Index borrows entries from git_index_.
+  } else {
+    index_.reset();
+    head_ = {};
+    index_stat_ = {};
+    // Force a refresh even when the index was removed or has no checksum.
+    VERIFY(!git_index_read(git_index_, 1)) << GitError();
+  }
+  UpdateShards();
+  if (exists) index_stat_ = st;
+}
+
 IndexStats Repo::GetIndexStats(const git_oid* head, git_config* cfg) {
   ON_SCOPE_EXIT(this, orig_lim = lim_) { lim_ = orig_lim; };
   auto Off = [&](const char* name) {
@@ -144,24 +178,7 @@ IndexStats Repo::GetIndexStats(const git_oid* head, git_config* cfg) {
     lim_.max_num_conflicted = 0;
   }
 
-  if (git_index_) {
-    int new_index;
-    VERIFY(!git_index_read_ex(git_index_, 0, &new_index)) << GitError();
-    if (new_index) {
-      head_ = {};
-      index_.reset();
-    }
-  } else {
-    VERIFY(!git_repository_index(&git_index_, repo_)) << GitError();
-    // Query an attribute (doesn't matter which) to initialize repo's attribute
-    // cache. It's a workaround for synchronization bugs (data races) in libgit2
-    // that result from lazy cache initialization without synchronization.
-    // Thankfully, subsequent cache reads and writes are properly synchronized.
-    const char* attr;
-    VERIFY(!git_attr_get(&attr, repo_, 0, "x", "x")) << GitError();
-  }
-
-  UpdateShards();
+  RefreshIndex();
   Store(error_, false);
   Store(unstaged_, {});
   Store(untracked_, {});
@@ -169,6 +186,12 @@ IndexStats Repo::GetIndexStats(const git_oid* head, git_config* cfg) {
 
   std::vector<const char*> dirty_candidates;
   const size_t index_size = git_index_entrycount(git_index_);
+
+  // Workers borrow dirty_candidates and the index even if a later scan throws.
+  bool waited = false;
+  ON_SCOPE_EXIT(&) {
+    if (!waited) Wait();
+  };
 
   if (!lim_.max_num_staged && !lim_.max_num_conflicted) {
     head_ = {};
@@ -183,7 +206,7 @@ IndexStats Repo::GetIndexStats(const git_oid* head, git_config* cfg) {
       LOG(INFO) << "Index and HEAD unchanged; staged = " << Load(staged_)
                 << ", conflicted = " << Load(conflicted_);
     } else {
-      head_ = *head;
+      head_ = {};
       Store(staged_, {});
       Store(conflicted_, {});
       Store(staged_new_, {});
@@ -198,7 +221,7 @@ IndexStats Repo::GetIndexStats(const git_oid* head, git_config* cfg) {
     size_t skip_worktree = 0;
     size_t assume_unchanged = 0;
     for (size_t i = 0; i != index_size; ++i) {
-      const git_index_entry* entry = git_index_get_byindex_no_sort(git_index_, i);
+      const git_index_entry* entry = git_index_get_byindex(git_index_, i);
       if (!(entry->flags_extended & GIT_INDEX_ENTRY_INTENT_TO_ADD)) ++staged;
       if (entry->flags_extended & GIT_INDEX_ENTRY_SKIP_WORKTREE) ++skip_worktree;
       if (entry->flags & GIT_INDEX_ENTRY_VALID) ++assume_unchanged;
@@ -226,7 +249,9 @@ IndexStats Repo::GetIndexStats(const git_oid* head, git_config* cfg) {
   }
 
   Wait();
+  waited = true;
   VERIFY(!Load(error_));
+  if (head && (lim_.max_num_staged || lim_.max_num_conflicted)) head_ = *head;
 
   size_t num_staged = std::min(Load(staged_), lim_.max_num_staged);
   size_t num_unstaged = std::min(Load(unstaged_), lim_.max_num_unstaged);
@@ -259,18 +284,23 @@ int Repo::OnDelta(const char* type, const git_diff_delta& d, std::atomic<size_t>
   } else {
     LOG(INFO) << Msg();
   }
-  if (v + 1 < m1) return GIT_DIFF_DELTA_DO_NOT_INSERT;
-  if (Load(c2) < m2) return GIT_DIFF_DELTA_DO_NOT_INSERT | GIT_DIFF_DELTA_SKIP_TYPE;
+  if (v + 1 < m1) return 1;
+  if (Load(c2) < m2) return 1;
   return GIT_EUSER;
 }
 
 void Repo::StartDirtyScan(const std::vector<const char*>& paths) {
   if (paths.empty()) return;
 
+  // Per-diff state. Every git_diff_index_to_workdir call gets its own instance.
+  struct Scan {
+    Repo* repo;
+    std::string last_deleted;
+  };
+
   git_diff_options opt = GIT_DIFF_OPTIONS_INIT;
-  opt.payload = this;
   opt.flags = GIT_DIFF_INCLUDE_TYPECHANGE_TREES | GIT_DIFF_SKIP_BINARY_CHECK |
-              GIT_DIFF_DISABLE_PATHSPEC_MATCH | GIT_DIFF_EXEMPLARS;
+              GIT_DIFF_DISABLE_PATHSPEC_MATCH;
   if (lim_.max_num_untracked) {
     opt.flags |= GIT_DIFF_INCLUDE_UNTRACKED;
     if (lim_.recurse_untracked_dirs) opt.flags |= GIT_DIFF_RECURSE_UNTRACKED_DIRS;
@@ -280,37 +310,66 @@ void Repo::StartDirtyScan(const std::vector<const char*>& paths) {
   opt.ignore_submodules = GIT_SUBMODULE_IGNORE_DIRTY;
   opt.notify_cb = +[](const git_diff* diff, const git_diff_delta* delta,
                       const char* matched_pathspec, void* payload) -> int {
-    if (delta->status == GIT_DELTA_CONFLICTED) return GIT_DIFF_DELTA_DO_NOT_INSERT;
-    Repo* repo = static_cast<Repo*>(payload);
+    if (delta->status == GIT_DELTA_CONFLICTED) return 1;
+    Scan* scan = static_cast<Scan*>(payload);
+    Repo* repo = scan->repo;
     if (Load(repo->error_)) return GIT_EUSER;
     if (delta->status == GIT_DELTA_UNTRACKED) {
+      // Upstream libgit2 notifies about an untracked directory before checking whether
+      // it contains anything non-ignored; deltas for empty and ignored-only directories
+      // are discarded after this callback runs. Returning 0 lets libgit2 keep directory
+      // deltas (and perform that check); the survivors are counted after the diff
+      // completes in StartDirtyScan.
+      const char* path = delta->new_file.path;
+      size_t len = std::strlen(path);
+      if (len && path[len - 1] == '/') return 0;
       return repo->OnDelta("untracked", *delta, repo->untracked_, repo->lim_.max_num_untracked,
                            repo->unstaged_, repo->lim_.max_num_unstaged);
     } else {
-      if (delta->status == GIT_DELTA_DELETED) Inc(repo->unstaged_deleted_);
+      if (delta->status == GIT_DELTA_DELETED) {
+        // When a tracked file is replaced by a directory, upstream libgit2 reports the
+        // deletion twice in a row unless GIT_DIFF_RECURSE_UNTRACKED_DIRS is set: with
+        // GIT_DIFF_INCLUDE_TYPECHANGE_TREES handle_unmatched_old_item() skips over the
+        // directory without advancing past the deleted index entry. Count it once.
+        if (scan->last_deleted == delta->old_file.path) return 1;
+        scan->last_deleted = delta->old_file.path;
+        Inc(repo->unstaged_deleted_);
+      }
       return repo->OnDelta("unstaged", *delta, repo->unstaged_, repo->lim_.max_num_unstaged,
                            repo->untracked_, repo->lim_.max_num_untracked);
     }
   };
 
-  const Str<> str(git_index_is_case_sensitive(git_index_));
+  const Str<> str(IndexIsCaseSensitive(git_index_));
   auto shard = shards_.begin();
   for (auto p = paths.begin(); p != paths.end();) {
-    opt.range_start = *p;
-    opt.range_end = *p;
+    const char* range_start = *p;
+    const char* range_end = *p;
     opt.pathspec.strings = const_cast<char**>(&*p);
     opt.pathspec.count = 1;
     while (!shard->Contains(str, StringView(*p))) ++shard;
     while (++p != paths.end() && shard->Contains(str, StringView(*p))) {
-      opt.range_end = *p;
+      range_end = *p;
       ++opt.pathspec.count;
     }
-    RunAsync([this, opt]() {
+    RunAsync([this, opt, range_start, range_end]() mutable {
+      Scan scan = {this};
+      opt.payload = &scan;
       git_diff* diff = nullptr;
-      LOG(DEBUG) << "git_diff_index_to_workdir from " << Print(opt.range_start) << " to "
-                 << Print(opt.range_end);
+      LOG(DEBUG) << "git_diff_index_to_workdir from " << Print(range_start) << " to "
+                 << Print(range_end);
       switch (git_diff_index_to_workdir(&diff, repo_, git_index_, &opt)) {
         case 0:
+          // The only deltas the notify callback lets libgit2 insert are untracked
+          // directories; those that survived are non-empty and contain something
+          // that is not ignored. Count them here.
+          for (size_t i = 0, n = git_diff_num_deltas(diff); i != n; ++i) {
+            const git_diff_delta* d = git_diff_get_delta(diff, i);
+            if (d->status == GIT_DELTA_UNTRACKED) {
+              OnDelta("untracked", *d, untracked_, lim_.max_num_untracked, unstaged_,
+                      lim_.max_num_unstaged);
+            }
+          }
           git_diff_free(diff);
           break;
         case GIT_EUSER:
@@ -331,7 +390,7 @@ void Repo::StartStagedScan(const git_oid* head) {
   VERIFY(!git_commit_tree(&tree, commit)) << GitError();
 
   git_diff_options opt = GIT_DIFF_OPTIONS_INIT;
-  opt.flags = GIT_DIFF_EXEMPLARS | GIT_DIFF_INCLUDE_TYPECHANGE_TREES;
+  opt.flags = GIT_DIFF_INCLUDE_TYPECHANGE_TREES;
   opt.payload = this;
   opt.notify_cb = +[](const git_diff* diff, const git_diff_delta* delta,
                       const char* matched_pathspec, void* payload) -> int {
@@ -341,47 +400,57 @@ void Repo::StartStagedScan(const git_oid* head) {
       return repo->OnDelta("conflicted", *delta, repo->conflicted_, repo->lim_.max_num_conflicted,
                            repo->staged_, repo->lim_.max_num_staged);
     } else {
-      if (delta->status == GIT_DELTA_ADDED) Inc(repo->staged_new_);
+      if (delta->status == GIT_DELTA_ADDED) {
+        // Upstream libgit2 reports intent-to-add entries (`git add -N`) as added to the
+        // index. Git doesn't consider them staged and neither should we.
+        const git_index_entry* entry =
+            git_index_get_bypath(repo->git_index_, delta->new_file.path, 0);
+        if (entry && (entry->flags_extended & GIT_INDEX_ENTRY_INTENT_TO_ADD)) return 1;
+        Inc(repo->staged_new_);
+      }
       if (delta->status == GIT_DELTA_DELETED) Inc(repo->staged_deleted_);
       return repo->OnDelta("staged", *delta, repo->staged_, repo->lim_.max_num_staged,
                            repo->conflicted_, repo->lim_.max_num_conflicted);
     }
   };
 
-  for (const Shard& shard : shards_) {
-    RunAsync([this, tree, opt, shard]() mutable {
-      size_t skip_worktree = 0;
-      size_t assume_unchanged = 0;
-      for (size_t i = shard.start_i; i != shard.end_i; ++i) {
-        const git_index_entry* entry = git_index_get_byindex_no_sort(git_index_, i);
-        if (entry->flags_extended & GIT_INDEX_ENTRY_SKIP_WORKTREE) ++skip_worktree;
-        if (entry->flags & GIT_INDEX_ENTRY_VALID) ++assume_unchanged;
-      }
-      Inc(skip_worktree_, skip_worktree);
-      Inc(assume_unchanged_, assume_unchanged);
-      opt.range_start = shard.start_s.c_str();
-      opt.range_end = shard.end_s.c_str();
-      git_diff* diff = nullptr;
-      LOG(DEBUG) << "git_diff_tree_to_index from " << Print(opt.range_start) << " to "
-                 << Print(opt.range_end);
-      switch (git_diff_tree_to_index(&diff, repo_, tree, git_index_, &opt)) {
-        case 0:
-          git_diff_free(diff);
-          break;
-        case GIT_EUSER:
-          break;
-        default:
-          LOG(ERROR) << "git_diff_tree_to_index: " << GitError();
-          throw Exception();
-      }
-    });
+  size_t skip_worktree = 0;
+  size_t assume_unchanged = 0;
+  size_t index_size = git_index_entrycount(git_index_);
+  for (size_t i = 0; i != index_size; ++i) {
+    const git_index_entry* entry = git_index_get_byindex(git_index_, i);
+    if (entry->flags_extended & GIT_INDEX_ENTRY_SKIP_WORKTREE) ++skip_worktree;
+    if (entry->flags & GIT_INDEX_ENTRY_VALID) ++assume_unchanged;
   }
+  Inc(skip_worktree_, skip_worktree);
+  Inc(assume_unchanged_, assume_unchanged);
+
+  bool scheduled = false;
+  ON_SCOPE_EXIT(&) {
+    if (!scheduled) git_tree_free(tree);
+  };
+  RunAsync([this, tree, opt]() mutable {
+    ON_SCOPE_EXIT(=) { git_tree_free(tree); };
+    git_diff* diff = nullptr;
+    LOG(DEBUG) << "git_diff_tree_to_index";
+    switch (git_diff_tree_to_index(&diff, repo_, tree, git_index_, &opt)) {
+      case 0:
+        git_diff_free(diff);
+        break;
+      case GIT_EUSER:
+        break;
+      default:
+        LOG(ERROR) << "git_diff_tree_to_index: " << GitError();
+        throw Exception();
+    }
+  });
+  scheduled = true;
 }
 
 void Repo::UpdateShards() {
   constexpr size_t kEntriesPerShard = 512;
 
-  const Str<> str(git_index_is_case_sensitive(git_index_));
+  const Str<> str(IndexIsCaseSensitive(git_index_));
   size_t index_size = git_index_entrycount(git_index_);
   ON_SCOPE_EXIT(&) {
     LOG(INFO) << "Splitting " << index_size << " object(s) into " << shards_.size() << " shard(s)";
@@ -405,7 +474,7 @@ void Repo::UpdateShards() {
 
   for (size_t i = 0; i != shards - 1; ++i) {
     size_t idx = (i + 1) * index_size / shards;
-    std::string split = git_index_get_byindex_no_sort(git_index_, idx)->path;
+    std::string split = git_index_get_byindex(git_index_, idx)->path;
     auto pos = split.find_last_of('/');
     if (pos == std::string::npos) continue;
     split = split.substr(0, pos + 1);
@@ -434,7 +503,7 @@ void Repo::UpdateShards() {
   CHECK(shards_.back().end_i == index_size);
   for (size_t i = 0; i != shards_.size(); ++i) {
     if (i) {
-      const git_index_entry* entry = git_index_get_byindex_no_sort(git_index_, shards_[i].start_i);
+      const git_index_entry* entry = git_index_get_byindex(git_index_, shards_[i].start_i);
       CHECK(!std::memcmp(shards_[i].start_s.c_str(), entry->path, shards_[i].start_s.size()));
       CHECK(str.Lt(shards_[i - 1].end_s, shards_[i].start_s));
       CHECK(shards_[i - 1].end_i == shards_[i].start_i);
@@ -456,17 +525,12 @@ void Repo::RunAsync(std::function<void()> f) {
   Inc(inflight_);
   try {
     GlobalThreadPool()->Schedule([this, f = std::move(f)] {
+      // Publish failures before the last worker releases Wait().
+      ON_SCOPE_EXIT(&) { DecInflight(); };
       try {
-        ON_SCOPE_EXIT(&) { DecInflight(); };
         f();
       } catch (const Exception&) {
-        if (!Load(error_)) {
-          std::unique_lock<std::mutex> lock(mutex_);
-          if (!Load(error_)) {
-            Store(error_, true);
-            cv_.notify_one();
-          }
-        }
+        Store(error_, true);
       }
     });
   } catch (...) {

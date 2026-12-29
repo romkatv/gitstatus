@@ -48,6 +48,7 @@ class TagDb {
   std::string TagForCommit(const git_oid& oid);
 
  private:
+  std::string ReftableTagForCommit(const git_oid& oid) const;
   void ReadLooseTags();
   void UpdatePack();
   void ParsePack();
@@ -55,10 +56,15 @@ class TagDb {
 
   bool IsLooseTag(const char* name) const;
 
-  bool TagHasTarget(const char* name, const git_oid* target) const;
+  // Takes ownership of ref.
+  bool TagHasTarget(git_reference* ref, const git_oid* target) const;
 
   git_repository* const repo_;
+  const bool reftable_;
   git_refdb* const refdb_;
+  const git_oid_t oid_type_;
+  const size_t oid_raw_size_;
+  const size_t oid_hex_size_;
 
   Arena pack_arena_;
   struct stat pack_stat_ = {};

@@ -175,6 +175,18 @@ std::vector<const char*> ScanDirs(git_index* index, int root_fd, IndexDir* const
 
     auto Basename = [&](const git_index_entry* e) { return e->path + dir.path.len; };
 
+    // Pathspec under which a new (untracked) entry of this directory is reported to
+    // git_diff_index_to_workdir. A bare file path doesn't work with upstream libgit2:
+    // with GIT_DIFF_DISABLE_PATHSPEC_MATCH the pathspec filters tracked siblings out
+    // of the index iterator, the enclosing directory then looks like an untracked
+    // tree whose path doesn't literally match the pathspec, and the diff skips the
+    // whole directory without descending into it. The enclosing directory always has
+    // tracked entries in the index, so passing the directory itself as the pathspec
+    // keeps the index iterator populated and makes the diff descend.
+    auto NewCandidatePath = [&](const char* path) {
+      return dir.path.len ? dir.pathspec : path;
+    };
+
     auto AddUnmached = [&](StringView basename) {
       if (!basename.len) {
         dir.st = {};
@@ -185,7 +197,7 @@ std::vector<const char*> ScanDirs(git_index* index, int root_fd, IndexDir* const
       }
       char* path = dir.arena.StrCat(dir.path, basename);
       dir.unmatched.push_back(path);
-      AddCandidate(basename.len ? "new" : "unreadable", path);
+      AddCandidate(basename.len ? "new" : "unreadable", basename.len ? NewCandidatePath(path) : path);
     };
 
     auto StatFiles = [&]() {
@@ -236,7 +248,7 @@ std::vector<const char*> ScanDirs(git_index* index, int root_fd, IndexDir* const
       }
       if (opts.untracked_cache == Tribool::kTrue && StatEq(st, dir.st)) {
         StatFiles();
-        for (const char* path : dir.unmatched) AddCandidate("new", path);
+        for (const char* path : dir.unmatched) AddCandidate("new", NewCandidatePath(path));
         continue;
       }
       dir.st = st;
@@ -306,10 +318,17 @@ std::vector<const char*> ScanDirs(git_index* index, int root_fd, IndexDir* const
 }  // namespace
 
 RepoCaps::RepoCaps(git_repository* repo, git_index* index) {
-  trust_filemode = git_index_is_filemode_trustworthy(index);
-  has_symlinks = git_index_supports_symlinks(index);
-  case_sensitive = git_index_is_case_sensitive(index);
-  precompose_unicode = git_index_precompose_unicode(index);
+  int index_caps = git_index_caps(index);
+  trust_filemode = !(index_caps & GIT_INDEX_CAPABILITY_NO_FILEMODE);
+  has_symlinks = !(index_caps & GIT_INDEX_CAPABILITY_NO_SYMLINKS);
+  case_sensitive = !(index_caps & GIT_INDEX_CAPABILITY_IGNORE_CASE);
+  precompose_unicode = false;
+  git_config* cfg;
+  if (!git_repository_config_snapshot(&cfg, repo)) {
+    ON_SCOPE_EXIT(=) { git_config_free(cfg); };
+    int val;
+    if (!git_config_get_bool(&val, cfg, "core.precomposeunicode")) precompose_unicode = val;
+  }
   LOG(DEBUG) << "Repository capabilities for " << Print(git_repository_workdir(repo)) << ": "
              << "is_filemode_trustworthy = " << std::boolalpha << trust_filemode << ", "
              << "index_supports_symlinks = " << std::boolalpha << has_symlinks << ", "
@@ -328,7 +347,7 @@ Index::Index(git_repository* repo, git_index* index)
 }
 
 size_t Index::InitDirs(git_index* index) {
-  const Str<> str(git_index_is_case_sensitive(index));
+  const Str<> str(caps_.case_sensitive);
   const size_t index_size = git_index_entrycount(index);
   dirs_.reserve(index_size / 8);
   std::stack<IndexDir*> stack;
@@ -348,7 +367,7 @@ size_t Index::InitDirs(git_index* index) {
   };
 
   for (size_t i = 0; i != index_size; ++i) {
-    const git_index_entry* entry = git_index_get_byindex_no_sort(index, i);
+    const git_index_entry* entry = git_index_get_byindex(index, i);
     IndexDir* prev = stack.top();
     size_t common_len, common_depth;
     CommonDir(str, prev->path.ptr, entry->path, &common_len, &common_depth);
@@ -362,6 +381,7 @@ size_t Index::InitDirs(git_index* index) {
       top->subdirs.push_back(subdir);
       IndexDir* dir = arena_.DirectInit<IndexDir>(&arena_);
       dir->path = StringView(entry->path, p - entry->path + 1);
+      dir->pathspec = arena_.StrDup(dir->path);
       dir->basename = subdir;
       dir->depth = stack.size();
       CHECK(dir->path.ptr[dir->path.len - 1] == '/');
@@ -447,9 +467,23 @@ std::vector<const char*> Index::GetDirtyCandidates(const ScanOpts& opts) {
   }
 
   VERIFY(!error);
-  StrSort(res.begin(), res.end(), git_index_is_case_sensitive(git_index_));
+  StrSort(res.begin(), res.end(), caps_.case_sensitive);
   auto StrEq = [](const char* a, const char* b) { return !strcmp(a, b); };
   res.erase(std::unique(res.begin(), res.end(), StrEq), res.end());
+  // A directory candidate covers everything under it. Drop candidates contained
+  // within a preceding directory candidate so that no path is diffed -- and hence
+  // counted -- twice when candidates end up in different git_diff_index_to_workdir
+  // calls (see Repo::StartDirtyScan).
+  auto Contains = [&](const char* dir, const char* path) {
+    size_t len = std::strlen(dir);
+    if (!len || dir[len - 1] != '/') return false;
+    return caps_.case_sensitive ? !std::strncmp(path, dir, len) : !strncasecmp(path, dir, len);
+  };
+  size_t n = 0;
+  for (const char* path : res) {
+    if (!n || !Contains(res[n - 1], path)) res[n++] = path;
+  }
+  res.resize(n);
   return res;
 }
 

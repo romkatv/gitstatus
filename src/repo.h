@@ -84,6 +84,7 @@ class Repo {
     size_t end_i;
   };
 
+  void RefreshIndex();
   void UpdateShards();
 
   int OnDelta(const char* type, const git_diff_delta& d, std::atomic<size_t>& c1, size_t m1,
@@ -99,6 +100,7 @@ class Repo {
   Limits lim_;
   git_repository* const repo_;
   git_index* git_index_ = nullptr;
+  struct stat index_stat_ = {};
   std::vector<Shard> shards_;
   git_oid head_ = {};
   TagDb tag_db_;
