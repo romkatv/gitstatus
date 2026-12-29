@@ -292,8 +292,13 @@ int Repo::OnDelta(const char* type, const git_diff_delta& d, std::atomic<size_t>
 void Repo::StartDirtyScan(const std::vector<const char*>& paths) {
   if (paths.empty()) return;
 
+  // Per-diff state. Every git_diff_index_to_workdir call gets its own instance.
+  struct Scan {
+    Repo* repo;
+    std::string last_deleted;
+  };
+
   git_diff_options opt = GIT_DIFF_OPTIONS_INIT;
-  opt.payload = this;
   opt.flags = GIT_DIFF_INCLUDE_TYPECHANGE_TREES | GIT_DIFF_SKIP_BINARY_CHECK |
               GIT_DIFF_DISABLE_PATHSPEC_MATCH;
   if (lim_.max_num_untracked) {
@@ -306,7 +311,8 @@ void Repo::StartDirtyScan(const std::vector<const char*>& paths) {
   opt.notify_cb = +[](const git_diff* diff, const git_diff_delta* delta,
                       const char* matched_pathspec, void* payload) -> int {
     if (delta->status == GIT_DELTA_CONFLICTED) return 1;
-    Repo* repo = static_cast<Repo*>(payload);
+    Scan* scan = static_cast<Scan*>(payload);
+    Repo* repo = scan->repo;
     if (Load(repo->error_)) return GIT_EUSER;
     if (delta->status == GIT_DELTA_UNTRACKED) {
       // Upstream libgit2 notifies about an untracked directory before checking whether
@@ -320,7 +326,15 @@ void Repo::StartDirtyScan(const std::vector<const char*>& paths) {
       return repo->OnDelta("untracked", *delta, repo->untracked_, repo->lim_.max_num_untracked,
                            repo->unstaged_, repo->lim_.max_num_unstaged);
     } else {
-      if (delta->status == GIT_DELTA_DELETED) Inc(repo->unstaged_deleted_);
+      if (delta->status == GIT_DELTA_DELETED) {
+        // When a tracked file is replaced by a directory, upstream libgit2 reports the
+        // deletion twice in a row unless GIT_DIFF_RECURSE_UNTRACKED_DIRS is set: with
+        // GIT_DIFF_INCLUDE_TYPECHANGE_TREES handle_unmatched_old_item() skips over the
+        // directory without advancing past the deleted index entry. Count it once.
+        if (scan->last_deleted == delta->old_file.path) return 1;
+        scan->last_deleted = delta->old_file.path;
+        Inc(repo->unstaged_deleted_);
+      }
       return repo->OnDelta("unstaged", *delta, repo->unstaged_, repo->lim_.max_num_unstaged,
                            repo->untracked_, repo->lim_.max_num_untracked);
     }
@@ -338,7 +352,9 @@ void Repo::StartDirtyScan(const std::vector<const char*>& paths) {
       range_end = *p;
       ++opt.pathspec.count;
     }
-    RunAsync([this, opt, range_start, range_end]() {
+    RunAsync([this, opt, range_start, range_end]() mutable {
+      Scan scan = {this};
+      opt.payload = &scan;
       git_diff* diff = nullptr;
       LOG(DEBUG) << "git_diff_index_to_workdir from " << Print(range_start) << " to "
                  << Print(range_end);
@@ -384,7 +400,14 @@ void Repo::StartStagedScan(const git_oid* head) {
       return repo->OnDelta("conflicted", *delta, repo->conflicted_, repo->lim_.max_num_conflicted,
                            repo->staged_, repo->lim_.max_num_staged);
     } else {
-      if (delta->status == GIT_DELTA_ADDED) Inc(repo->staged_new_);
+      if (delta->status == GIT_DELTA_ADDED) {
+        // Upstream libgit2 reports intent-to-add entries (`git add -N`) as added to the
+        // index. Git doesn't consider them staged and neither should we.
+        const git_index_entry* entry =
+            git_index_get_bypath(repo->git_index_, delta->new_file.path, 0);
+        if (entry && (entry->flags_extended & GIT_INDEX_ENTRY_INTENT_TO_ADD)) return 1;
+        Inc(repo->staged_new_);
+      }
       if (delta->status == GIT_DELTA_DELETED) Inc(repo->staged_deleted_);
       return repo->OnDelta("staged", *delta, repo->staged_, repo->lim_.max_num_staged,
                            repo->conflicted_, repo->lim_.max_num_conflicted);
