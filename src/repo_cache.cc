@@ -107,9 +107,13 @@ Repo* RepoCache::Open(const std::string& dir, bool from_dotgit) {
 
   auto it = cache_.find(gitdir);
   if (it != cache_.end()) {
-    lru_.erase(it->second->lru);
-    it->second->lru = lru_.insert({Clock::now(), it});
-    return it->second.get();
+    const char* cached_workdir = git_repository_workdir(it->second->repo());
+    if (cached_workdir && workdir == cached_workdir) {
+      lru_.erase(it->second->lru);
+      it->second->lru = lru_.insert({Clock::now(), it});
+      return it->second.get();
+    }
+    Erase(it);
   }
 
   // Opening from gitdir is faster but we cannot use it when gitdir came from a .git file.
